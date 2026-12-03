@@ -1,0 +1,39 @@
+name: Test live source fetch
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      SITE: https://moontv-plus.843079712.workers.dev
+      USERNAME: ${{ secrets.USERNAME }}
+      PASSWORD: ${{ secrets.PASSWORD }}
+    steps:
+      - name: Login
+        run: |
+          payload=$(printf '{"username":"%s","password":"%s"}' "$USERNAME" "$PASSWORD")
+          curl -sS -c cookies.txt -o /dev/null -X POST -H 'Content-Type: application/json' -d "$payload" "$SITE/api/login"
+
+      - name: Precheck own-domain m3u
+        run: |
+          echo "=== precheck own asset ==="
+          curl -sS -b cookies.txt --max-time 90 -w '\nPRECHECK_HTTP=%{http_code}\n' \
+            --get --data-urlencode 'url=https://moontv-plus.843079712.workers.dev/iptv.m3u8' \
+            --data-urlencode 'moontv-source=mytv' \
+            "$SITE/api/live/precheck"
+
+      - name: Precheck github raw m3u
+        run: |
+          echo "=== precheck github raw ==="
+          curl -sS -b cookies.txt --max-time 90 -w '\nPRECHECK_HTTP=%{http_code}\n' \
+            --get --data-urlencode 'url=https://raw.githubusercontent.com/ganouxiao/MoonTVPlus/main/public/iptv.m3u8' \
+            --data-urlencode 'moontv-source=mytv' \
+            "$SITE/api/live/precheck"
+
+      - name: Direct channels with longer wait
+        run: |
+          curl -sS -b cookies.txt --max-time 240 -w '\nCHANNELS_HTTP=%{http_code}\n' \
+            "$SITE/api/live/channels?source=mytv" -o channels2.json
+          echo "BODY:"; head -c 500 channels2.json
