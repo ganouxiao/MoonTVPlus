@@ -1,0 +1,43 @@
+name: Diagnose live config
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    env:
+      SITE: https://moontv-plus.843079712.workers.dev
+      USERNAME: ${{ secrets.USERNAME }}
+      PASSWORD: ${{ secrets.PASSWORD }}
+    steps:
+      - name: Login and dump config
+        run: |
+          payload=$(printf '{"username":"%s","password":"%s"}' "$USERNAME" "$PASSWORD")
+          curl -sS -c cookies.txt -o login.json -X POST -H 'Content-Type: application/json' -d "$payload" "$SITE/api/login"
+          echo "LOGIN=$(cat login.json)"
+          curl -sS -b cookies.txt -o config.json "$SITE/api/admin/config"
+          python3 - <<'PY'
+          import json
+          d=json.load(open('config.json'))
+          cfg=d['Config']
+          print('ROLE',d.get('Role'))
+          lc=cfg.get('LiveConfig') or []
+          print('LIVECONFIG_COUNT',len(lc))
+          for x in lc:
+              print('LIVECONFIG',json.dumps({k:x.get(k) for k in ('key','name','url','disabled','from','tvbox')},ensure_ascii=False))
+          try:
+              cf=json.loads(cfg.get('ConfigFile') or '{}')
+          except Exception:
+              cf={}
+          print('CONFIGFILE_LIVES',json.dumps(cf.get('lives') or {},ensure_ascii=False))
+          print('FEATURE_PERMS',json.dumps(cfg.get('FeaturePermissions') or cfg.get('Permissions') or {},ensure_ascii=False)[:500])
+          print('USERCONFIG_TAGS',json.dumps(cfg.get('UserConfig',{}).get('Tags') or [],ensure_ascii=False)[:500])
+          PY
+          echo "=== live/sources ==="
+          curl -sS -b cookies.txt -o sources.json -w 'SOURCES_HTTP=%{http_code}\n' "$SITE/api/live/sources"
+          cat sources.json
+          echo
+          echo "=== live/channels ==="
+          curl -sS -b cookies.txt --max-time 180 -o channels.json -w 'CHANNELS_HTTP=%{http_code}\n' "$SITE/api/live/channels?source=mytv"
+          head -c 800 channels.json
