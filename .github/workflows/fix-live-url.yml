@@ -1,0 +1,80 @@
+name: Fix live source URL to github raw
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    env:
+      SITE: https://moontv-plus.843079712.workers.dev
+      USERNAME: ${{ secrets.USERNAME }}
+      PASSWORD: ${{ secrets.PASSWORD }}
+      M3U_URL: https://raw.githubusercontent.com/ganouxiao/MoonTVPlus/main/public/iptv.m3u8
+    steps:
+      - name: Login
+        run: |
+          payload=$(printf '{"username":"%s","password":"%s"}' "$USERNAME" "$PASSWORD")
+          code=$(curl -sS -c cookies.txt -o login.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$payload" "$SITE/api/login")
+          echo "LOGIN_HTTP=$code"
+          grep -q '"ok":true' login.json || { echo "::error::login failed"; exit 1; }
+
+      - name: Read config
+        run: |
+          curl -sS -b cookies.txt -o config.json "$SITE/api/admin/config"
+
+      - name: Update live source URL
+        run: |
+          python3 - <<'PY'
+          import json, os
+          url = os.environ["M3U_URL"]
+          data = json.load(open("config.json"))
+          cfg = data["Config"]
+          try:
+              cfgfile = json.loads(cfg.get("ConfigFile") or "{}")
+          except Exception:
+              cfgfile = {}
+          if not isinstance(cfgfile, dict):
+              cfgfile = {}
+          lives = cfgfile.get("lives")
+          if not isinstance(lives, dict):
+              lives = {}
+          lives["mytv"] = {"name":"精选直播源","url":url,"ua":"AptvPlayer/1.4.10"}
+          cfgfile["lives"] = lives
+          cfg["ConfigFile"] = json.dumps(cfgfile, ensure_ascii=False)
+
+          existing = cfg.get("LiveConfig") or []
+          new_live = {"key":"mytv","name":"精选直播源","url":url,"ua":"AptvPlayer/1.4.10","channelNumber":0,"from":"config","disabled":False}
+          cfg["LiveConfig"] = [x for x in existing if x.get("key")!="mytv"] + [new_live]
+          json.dump(cfg, open("new_config.json","w"), ensure_ascii=False)
+          print("NEW_URL", url)
+          print("LIVE_CONFIG_COUNT", len(cfg["LiveConfig"]))
+          PY
+
+      - name: Save and reload
+        run: |
+          code=$(curl -sS -b cookies.txt -o save.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary @new_config.json "$SITE/api/admin/config")
+          echo "SAVE_HTTP=$code"
+          [ "$code" = "200" ] || { cat save.json; echo "::error::save failed"; exit 1; }
+          curl -sS -b cookies.txt -o reload.json "$SITE/api/admin/reload"
+          echo "RELOAD_DONE"
+
+      - name: Verify channels
+        run: |
+          curl -sS -b cookies.txt --max-time 240 -o channels.json -w 'CHANNELS_HTTP=%{http_code}\n' "$SITE/api/live/channels?source=mytv"
+          python3 - <<'PY'
+          import json
+          d=json.load(open("channels.json"))
+          print("SUCCESS", d.get("success"), "ERR", d.get("error"))
+          data=d.get("data") or []
+          print("CHANNEL_COUNT", len(data))
+          groups={}
+          for c in data:
+              g=c.get("group") or "无分组"
+              groups[g]=groups.get(g,0)+1
+          for g,n in sorted(groups.items(), key=lambda x:-x[1])[:12]:
+              print("GROUP", g, n)
+          print("SAMPLE", [c.get("name") for c in data[:10]])
+          if len(data) < 100:
+              raise SystemExit("Too few channels")
+          PY
