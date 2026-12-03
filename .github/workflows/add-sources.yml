@@ -58,8 +58,8 @@ jobs:
               url = api + "?ac=videolist&pg=1"
               try:
                   req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                  with urllib.request.urlopen(req, timeout=15) as r:
-                      text = r.read(300000).decode("utf-8", "ignore")
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      text = r.read(5000000).decode("utf-8", "ignore")
                   obj = json.loads(text)
                   return isinstance(obj.get("list"), list) and len(obj["list"]) > 0
               except Exception as e:
@@ -114,6 +114,17 @@ jobs:
           echo
           if [ "$code" != "200" ]; then
             echo "::error::Config save failed"
+            exit 1
+          fi
+
+      - name: Reload config cache
+        run: |
+          code=$(curl -sS -b cookies.txt -o reload.json -w '%{http_code}' "$SITE/api/admin/reload")
+          echo "RELOAD_HTTP=$code"
+          cat reload.json || true
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::error::Config reload failed"
             exit 1
           fi
 
