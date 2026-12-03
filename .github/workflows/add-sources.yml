@@ -1,0 +1,140 @@
+name: Add video sources to MoonTVPlus
+
+on:
+  workflow_dispatch:
+
+jobs:
+  add-sources:
+    runs-on: ubuntu-latest
+    env:
+      SITE: https://moontv-plus.843079712.workers.dev
+      USERNAME: ${{ secrets.USERNAME }}
+      PASSWORD: ${{ secrets.PASSWORD }}
+
+    steps:
+      - name: Login and get auth cookie
+        run: |
+          payload=$(printf '{"username":"%s","password":"%s"}' "$USERNAME" "$PASSWORD")
+          code=$(curl -sS -c cookies.txt -o login.json -w '%{http_code}' \
+            -X POST -H 'Content-Type: application/json' \
+            -d "$payload" "$SITE/api/login")
+          echo "LOGIN_HTTP=$code"
+          cat login.json || true
+          echo
+          if [ "$code" != "200" ] || ! grep -q '"ok":true' login.json; then
+            echo "::error::Login failed"
+            exit 1
+          fi
+
+      - name: Read current admin config
+        run: |
+          code=$(curl -sS -b cookies.txt -o config.json -w '%{http_code}' "$SITE/api/admin/config")
+          echo "CONFIG_GET_HTTP=$code"
+          if [ "$code" != "200" ]; then
+            cat config.json || true
+            echo "::error::Cannot read admin config"
+            exit 1
+          fi
+          python3 -c "import json; d=json.load(open('config.json')); print('ROLE',d.get('Role'),'EXISTING_SOURCES',len(d.get('Config',{}).get('SourceConfig',[])))"
+
+      - name: Probe sources and build new config
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request
+
+          candidates = [
+            {"key": "bfzy", "name": "暴风资源", "api": "https://bfzyapi.com/api.php/provide/vod", "detail": "https://bfzyapi.com"},
+            {"key": "ffzy", "name": "非凡资源", "api": "https://cj.ffzyapi.com/api.php/provide/vod", "detail": "https://cj.ffzyapi.com"},
+            {"key": "lzi", "name": "量子资源", "api": "https://cj.lziapi.com/api.php/provide/vod", "detail": "https://cj.lziapi.com"},
+            {"key": "wujin", "name": "无尽资源", "api": "https://api.wujinapi.me/api.php/provide/vod", "detail": "https://api.wujinapi.me"},
+            {"key": "guangsu", "name": "光速资源", "api": "https://api.guangsuapi.com/api.php/provide/vod", "detail": "https://api.guangsuapi.com"},
+            {"key": "rycj", "name": "如意资源", "api": "https://cj.rycjapi.com/api.php/provide/vod", "detail": "https://cj.rycjapi.com"},
+            {"key": "jszy", "name": "极速资源", "api": "https://jszyapi.com/api.php/provide/vod", "detail": "https://jszyapi.com"},
+            {"key": "dyttzy", "name": "电影天堂", "api": "https://caiji.dyttzyapi.com/api.php/provide/vod", "detail": "https://caiji.dyttzyapi.com"},
+            {"key": "zy360", "name": "360资源", "api": "https://360zy.com/api.php/provide/vod", "detail": "https://360zy.com"},
+          ]
+
+          def works(api):
+              url = api + "?ac=videolist&pg=1"
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      text = r.read(300000).decode("utf-8", "ignore")
+                  obj = json.loads(text)
+                  return isinstance(obj.get("list"), list) and len(obj["list"]) > 0
+              except Exception as e:
+                  print("SOURCE_SKIP", api, type(e).__name__, str(e)[:80])
+                  return False
+
+          working = [c for c in candidates if works(c["api"])]
+          if not working:
+              raise SystemExit("No working video source found")
+          print("WORKING_SOURCES", [c["name"] for c in working])
+
+          data = json.load(open("config.json"))
+          cfg = data["Config"]
+
+          try:
+              cfgfile = json.loads(cfg.get("ConfigFile") or "{}")
+          except Exception:
+              cfgfile = {}
+          if not isinstance(cfgfile, dict):
+              cfgfile = {}
+          api_site = cfgfile.get("api_site")
+          if not isinstance(api_site, dict):
+              api_site = {}
+
+          new_sources = []
+          for c in working:
+              api_site[c["key"]] = {"api": c["api"], "name": c["name"], "detail": c["detail"]}
+              new_sources.append({
+                  "key": c["key"], "name": c["name"], "api": c["api"],
+                  "detail": c["detail"], "from": "config",
+                  "disabled": False, "weight": 0,
+              })
+
+          cfgfile["api_site"] = api_site
+          cfgfile.setdefault("cache_time", 7200)
+          cfg["ConfigFile"] = json.dumps(cfgfile, ensure_ascii=False)
+
+          existing = cfg.get("SourceConfig") or []
+          cfg["SourceConfig"] = [x for x in existing if x.get("from") != "config"] + new_sources
+
+          json.dump(cfg, open("new_config.json", "w"), ensure_ascii=False)
+          print("NEW_SOURCE_COUNT", len(cfg["SourceConfig"]))
+          PY
+
+      - name: Save admin config
+        run: |
+          code=$(curl -sS -b cookies.txt -o save.json -w '%{http_code}' \
+            -X POST -H 'Content-Type: application/json' \
+            --data-binary @new_config.json "$SITE/api/admin/config")
+          echo "CONFIG_POST_HTTP=$code"
+          cat save.json || true
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::error::Config save failed"
+            exit 1
+          fi
+
+      - name: Verify saved sources
+        run: |
+          code=$(curl -sS -b cookies.txt -o config_after.json -w '%{http_code}' "$SITE/api/admin/config")
+          echo "CONFIG_VERIFY_HTTP=$code"
+          if [ "$code" != "200" ]; then
+            echo "::error::Config verification failed"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          d = json.load(open("config_after.json"))
+          cfg = d["Config"]
+          sources = cfg.get("SourceConfig") or []
+          print("SAVED_SOURCE_COUNT", len(sources))
+          for s in sources:
+              print("SOURCE", s.get("key"), s.get("name"), s.get("api"), "disabled=", s.get("disabled", False))
+          cfgfile = json.loads(cfg.get("ConfigFile") or "{}")
+          print("CONFIGFILE_API_SITE_COUNT", len(cfgfile.get("api_site") or {}))
+          if not sources:
+              raise SystemExit("No sources saved")
+          PY
