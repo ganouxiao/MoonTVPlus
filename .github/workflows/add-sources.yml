@@ -149,3 +149,15 @@ jobs:
           if not sources:
               raise SystemExit("No sources saved")
           PY
+
+      - name: Search smoke test
+        run: |
+          code=$(curl -sS -b cookies.txt -o search.json -w '%{http_code}' \
+            --get --data-urlencode 'q=庆余年' "$SITE/api/search")
+          echo "SEARCH_HTTP=$code"
+          python3 -c "import json; d=json.load(open('search.json')); print('SEARCH_RESULT_COUNT', len(d.get('results') or []))"
+          if [ "$code" != "200" ]; then
+            cat search.json || true
+            echo "::error::Search failed"
+            exit 1
+          fi
