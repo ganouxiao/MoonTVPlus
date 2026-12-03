@@ -1,0 +1,128 @@
+name: Deploy to Cloudflare (D1 minimal)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: cloudflare-d1-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  deployments: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    name: Deploy MoonTVPlus to Cloudflare Workers with D1
+    env:
+      SKIP_MIGRATIONS: ${{ secrets.SKIP_MIGRATIONS }}
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate required secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          USERNAME: ${{ secrets.USERNAME }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: |
+          missing=0
+          for key in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID USERNAME PASSWORD D1_DATABASE_ID; do
+            if [ -z "${!key}" ]; then
+              echo "::error::Missing required secret: $key"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Preflight passed: 5 required secrets are present."
+
+      - name: Configure wrangler.toml for D1
+        env:
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+          USERNAME: ${{ secrets.USERNAME }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          D1_DATABASE_NAME: ${{ secrets.D1_DATABASE_NAME }}
+          NEXT_PUBLIC_SITE_NAME: ${{ vars.NEXT_PUBLIC_SITE_NAME }}
+          ANNOUNCEMENT: ${{ vars.ANNOUNCEMENT }}
+          CRON_PASSWORD: ${{ vars.CRON_PASSWORD }}
+          SITE_BASE: ${{ vars.SITE_BASE }}
+          INIT_CONFIG: ${{ vars.INIT_CONFIG }}
+        run: |
+          sed -i "s/REPLACE_WITH_YOUR_D1_DATABASE_ID/$D1_DATABASE_ID/g" wrangler.toml
+          if [ -z "$D1_DATABASE_NAME" ]; then
+            sed -i 's/^database_name = .*$/database_name = "moontvplus"/' wrangler.toml
+          else
+            sed -i "s/^database_name = .*$/database_name = \"$D1_DATABASE_NAME\"/" wrangler.toml
+          fi
+
+          append_var() {
+            local key=$1
+            local value=$2
+            if [ -z "$value" ]; then
+              return 0
+            fi
+            value=$(printf '%s' "$value" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+            printf '%s = "%s"\n' "$key" "$value" >> wrangler.toml
+          }
+
+          append_var NEXT_PUBLIC_STORAGE_TYPE d1
+          append_var USERNAME "$USERNAME"
+          append_var PASSWORD "$PASSWORD"
+          append_var NEXT_PUBLIC_SITE_NAME "$NEXT_PUBLIC_SITE_NAME"
+          append_var ANNOUNCEMENT "$ANNOUNCEMENT"
+          append_var CRON_PASSWORD "$CRON_PASSWORD"
+          append_var SITE_BASE "$SITE_BASE"
+          append_var INIT_CONFIG "$INIT_CONFIG"
+
+          echo "Final wrangler.toml:"
+          cat wrangler.toml
+
+      - name: Build for Cloudflare
+        run: pnpm run build:cloudflare
+
+      - name: Install Wrangler
+        if: env.SKIP_MIGRATIONS != 'true'
+        run: pnpm add -g wrangler@4.60.0
+
+      - name: Run D1 Database Migrations
+        if: env.SKIP_MIGRATIONS != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: |
+          echo "Running D1 migrations against database ID: $D1_DATABASE_ID"
+          for migration_file in ./migrations/*.sql; do
+            if [ -f "$migration_file" ]; then
+              echo "Executing migration: $(basename "$migration_file")"
+              wrangler d1 execute "$D1_DATABASE_ID" --remote --file="$migration_file"
+            fi
+          done
+          echo "Migrations completed successfully."
+
+      - name: Deploy to Cloudflare Workers
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy
+          packageManager: pnpm
+          wranglerVersion: "4.60.0"
