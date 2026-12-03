@@ -1,0 +1,155 @@
+name: Import IPTV live source to MoonTVPlus
+
+on:
+  workflow_dispatch:
+
+jobs:
+  import-live:
+    runs-on: ubuntu-latest
+    env:
+      SITE: https://moontv-plus.843079712.workers.dev
+      M3U_URL: https://moontv-plus.843079712.workers.dev/iptv.m3u8
+      USERNAME: ${{ secrets.USERNAME }}
+      PASSWORD: ${{ secrets.PASSWORD }}
+
+    steps:
+      - name: Verify M3U static asset is reachable
+        run: |
+          code=$(curl -sS -L --max-time 60 -o iptv.m3u8 -w '%{http_code}' "$M3U_URL")
+          echo "M3U_HTTP=$code"
+          if [ "$code" != "200" ]; then
+            echo "::error::M3U asset not reachable"
+            exit 1
+          fi
+          lines=$(grep -c '^#EXTINF' iptv.m3u8 || true)
+          urls=$(grep -cE '^https?://' iptv.m3u8 || true)
+          echo "M3U_EXTINF=$lines"
+          echo "M3U_URLS=$urls"
+          if [ "$lines" -lt 100 ]; then
+            echo "::error::M3U seems incomplete"
+            exit 1
+          fi
+
+      - name: Login and get auth cookie
+        run: |
+          payload=$(printf '{"username":"%s","password":"%s"}' "$USERNAME" "$PASSWORD")
+          code=$(curl -sS -c cookies.txt -o login.json -w '%{http_code}' \
+            -X POST -H 'Content-Type: application/json' \
+            -d "$payload" "$SITE/api/login")
+          echo "LOGIN_HTTP=$code"
+          if [ "$code" != "200" ] || ! grep -q '"ok":true' login.json; then
+            cat login.json || true
+            echo "::error::Login failed"
+            exit 1
+          fi
+
+      - name: Read current admin config
+        run: |
+          code=$(curl -sS -b cookies.txt -o config.json -w '%{http_code}' "$SITE/api/admin/config")
+          echo "CONFIG_GET_HTTP=$code"
+          if [ "$code" != "200" ]; then
+            cat config.json || true
+            echo "::error::Cannot read admin config"
+            exit 1
+          fi
+          python3 -c "import json; d=json.load(open('config.json')); print('EXISTING_LIVES',len(d.get('Config',{}).get('LiveConfig',[])))"
+
+      - name: Build config with IPTV live source
+        run: |
+          python3 - <<'PY'
+          import json
+          data = json.load(open("config.json"))
+          cfg = data["Config"]
+
+          try:
+              cfgfile = json.loads(cfg.get("ConfigFile") or "{}")
+          except Exception:
+              cfgfile = {}
+          if not isinstance(cfgfile, dict):
+              cfgfile = {}
+
+          lives = cfgfile.get("lives")
+          if not isinstance(lives, dict):
+              lives = {}
+          lives["mytv"] = {
+              "name": "精选直播源",
+              "url": "https://moontv-plus.843079712.workers.dev/iptv.m3u8",
+              "ua": "AptvPlayer/1.4.10",
+          }
+          cfgfile["lives"] = lives
+          cfg["ConfigFile"] = json.dumps(cfgfile, ensure_ascii=False)
+
+          new_live = {
+              "key": "mytv",
+              "name": "精选直播源",
+              "url": "https://moontv-plus.843079712.workers.dev/iptv.m3u8",
+              "ua": "AptvPlayer/1.4.10",
+              "channelNumber": 0,
+              "from": "config",
+              "disabled": False,
+          }
+          existing = cfg.get("LiveConfig") or []
+          kept = [x for x in existing if x.get("key") != "mytv"]
+          cfg["LiveConfig"] = kept + [new_live]
+
+          json.dump(cfg, open("new_config.json", "w"), ensure_ascii=False)
+          print("LIVE_CONFIG_COUNT", len(cfg["LiveConfig"]))
+          print("CONFIGFILE_LIVES_COUNT", len(cfgfile["lives"]))
+          PY
+
+      - name: Save admin config
+        run: |
+          code=$(curl -sS -b cookies.txt -o save.json -w '%{http_code}' \
+            -X POST -H 'Content-Type: application/json' \
+            --data-binary @new_config.json "$SITE/api/admin/config")
+          echo "CONFIG_POST_HTTP=$code"
+          cat save.json || true
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::error::Config save failed"
+            exit 1
+          fi
+
+      - name: Reload config cache
+        run: |
+          code=$(curl -sS -b cookies.txt -o reload.json -w '%{http_code}' "$SITE/api/admin/reload")
+          echo "RELOAD_HTTP=$code"
+          if [ "$code" != "200" ]; then
+            cat reload.json || true
+            echo "::error::Config reload failed"
+            exit 1
+          fi
+
+      - name: Verify live source and channels
+        run: |
+          code=$(curl -sS -b cookies.txt -o sources.json -w '%{http_code}' "$SITE/api/live/sources")
+          echo "LIVE_SOURCES_HTTP=$code"
+          cat sources.json || true
+          echo
+          python3 - <<'PY'
+          import json
+          d=json.load(open("sources.json"))
+          items=d.get("data") or []
+          print("LIVE_SOURCE_COUNT", len(items))
+          for x in items:
+              print("LIVE_SOURCE", x.get("key"), x.get("name"), x.get("url"))
+          if not any(x.get("key")=="mytv" for x in items):
+              raise SystemExit("mytv live source not present")
+          PY
+          code=$(curl -sS -b cookies.txt --max-time 180 -o channels.json -w '%{http_code}' "$SITE/api/live/channels?source=mytv")
+          echo "LIVE_CHANNELS_HTTP=$code"
+          python3 - <<'PY'
+          import json
+          d=json.load(open("channels.json"))
+          if not d.get("success"):
+              print("CHANNELS_ERROR", d.get("error"))
+          data=d.get("data") or []
+          print("LIVE_CHANNEL_COUNT", len(data))
+          groups={}
+          for c in data:
+              g=c.get("group") or "无分组"
+              groups[g]=groups.get(g,0)+1
+          for g,n in sorted(groups.items(), key=lambda x:-x[1])[:10]:
+              print("GROUP", g, n)
+          print("SAMPLE", [c.get("name") for c in data[:8]])
+          PY
