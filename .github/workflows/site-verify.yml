@@ -37,3 +37,23 @@ jobs:
             echo "::error::Next.js error page detected on /admin"
             exit 1
           fi
+
+      - name: Check admin login
+        env:
+          USERNAME: ${{ secrets.USERNAME }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+        run: |
+          url="https://moontv-plus.843079712.workers.dev/api/login"
+          payload=$(printf '{"username":"%s","password":"%s"}' "$USERNAME" "$PASSWORD")
+          code=$(curl -sS --max-time 30 -o login.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$payload" "$url")
+          echo "LOGIN_HTTP=$code"
+          head -c 300 login.json || true
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::error::Login returned HTTP $code"
+            exit 1
+          fi
+          if ! grep -q '"ok":true' login.json; then
+            echo "::error::Login response not ok"
+            exit 1
+          fi
