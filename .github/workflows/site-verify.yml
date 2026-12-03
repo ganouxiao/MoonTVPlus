@@ -1,0 +1,39 @@
+name: Verify MoonTVPlus site
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check home page
+        run: |
+          url="https://moontv-plus.843079712.workers.dev"
+          code=$(curl -sS -L --max-time 30 -o body.html -w '%{http_code}' "$url")
+          echo "HOME_HTTP=$code"
+          echo "--- body head ---"
+          head -c 400 body.html || true
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::error::Home page returned HTTP $code"
+            exit 1
+          fi
+          if grep -qiE 'Application error|server-side exception|Digest:' body.html; then
+            echo "::error::Next.js error page detected"
+            exit 1
+          fi
+
+      - name: Check admin page
+        run: |
+          url="https://moontv-plus.843079712.workers.dev/admin"
+          code=$(curl -sS -L --max-time 30 -o admin.html -w '%{http_code}' "$url")
+          echo "ADMIN_HTTP=$code"
+          if [ "$code" != "200" ]; then
+            echo "::error::Admin page returned HTTP $code"
+            exit 1
+          fi
+          if grep -qiE 'Application error|server-side exception|Digest:' admin.html; then
+            echo "::error::Next.js error page detected on /admin"
+            exit 1
+          fi
